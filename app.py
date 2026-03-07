@@ -5,7 +5,7 @@ import requests
 import time
 
 # ========== ПОЛУЧЕНИЕ ТОКЕНОВ ИЗ ПЕРЕМЕННЫХ ОКРУЖЕНИЯ ==========
-TELEGRAM_TOKEN = os.environ.get('8337211344:AAEXlwNP5LbFsqv-oq7DL3N0djP7a5rweGM')
+TELEGRAM_TOKEN = os.environ.get('7585384656:AAFFfYBJwBIp1v8PMPO82UMCjPZdWL_aJBQ')
 OPENROUTER_API_KEY = os.environ.get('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')
 
 # Проверка наличия токенов
