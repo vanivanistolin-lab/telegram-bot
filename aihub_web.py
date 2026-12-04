@@ -1,5 +1,7 @@
 """AI Hub Telegram bot, running via HTTPS webhook on Render."""
 import asyncio
+import base64
+import binascii
 import hashlib
 import hmac
 import time
@@ -353,7 +355,7 @@ async def google_models():
             data = res.json()
             for m in data.get("models",[]):
                 name = m.get("name","").removeprefix("models/")
-                if name.startswith("gemini-") and "generateContent" in m.get("supportedGenerationMethods",[]) and not any(x in name for x in ("image","tts","audio","live","embedding")):
+                if name.startswith("gemini-") and "generateContent" in m.get("supportedGenerationMethods",[]) and not any(x in name for x in ("tts","audio","live","embedding")):
                     entries.append(["google:"+name,"Google API"])
             token = data.get("nextPageToken")
             if not token:
@@ -363,7 +365,7 @@ async def google_models():
     except (httpx.HTTPError, ValueError):
         return google_cache[1]
 
-async def completion(model, messages):
+async def completion(model, messages, attachments=None, media=None):
     if model.startswith("google:"):
         if not GEMINI_API_KEY:
             raise ValueError("Google API key missing")
@@ -380,11 +382,18 @@ async def completion(model, messages):
                 contents[-1]["parts"].append(part)
             else:
                 contents.append({"role":role,"parts":[part]})
+        for f in attachments or []:
+            contents[-1]["parts"].append({"inlineData":{"mimeType":f["mime"],"data":f["data"]}})
+        payload = {"contents":contents}
+        if "image" in name:
+            payload["generationConfig"] = {"responseModalities":["TEXT","IMAGE"]}
+        else:
+            payload["systemInstruction"] = {"parts":[{"text":"Format source code in fenced Markdown code blocks."}]}
         for attempt in range(6):
             response = await app.state.client.post(
                 "https://generativelanguage.googleapis.com/v1beta/models/"+name+":generateContent",
                 headers={"x-goog-api-key":GEMINI_API_KEY},
-                json={"contents":contents,"systemInstruction":{"parts":[{"text":"Format source code in fenced Markdown code blocks."}]}},
+                json=payload,
                 timeout=110)
             log.info("Google model %s returned HTTP %s",name,response.status_code)
             if response.status_code != 503 or attempt == 5:
@@ -392,7 +401,14 @@ async def completion(model, messages):
             await asyncio.sleep(2 ** attempt)
         response.raise_for_status()
         data = response.json()
-        return "\n".join(p["text"] for p in data["candidates"][0]["content"]["parts"] if "text" in p and not p.get("thought"))
+        parts = data["candidates"][0]["content"]["parts"]
+        if media is not None:
+            for p in parts:
+                img = p.get("inlineData") or p.get("inline_data") or {}
+                mime = img.get("mimeType") or img.get("mime_type")
+                if mime in ("image/png","image/jpeg","image/webp") and img.get("data"):
+                    media.append({"mime":mime,"data":img["data"]})
+        return "\n".join(p["text"] for p in parts if "text" in p and not p.get("thought")) or ("Изображение готово." if media else "")
     if not AI_API_KEY:
         raise ValueError("API key missing")
     response = await app.state.client.post(AI_BASE_URL+"/chat/completions",headers={"Authorization":"Bearer "+AI_API_KEY},json={"model":model,"messages":[{"role":"system","content":"Format source code in fenced Markdown code blocks."}]+messages,"stream":False},timeout=110)
@@ -433,9 +449,26 @@ async def miniapp_chat(request: Request):
             prompt = body.get("prompt", "")
             if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 50000:
                 raise HTTPException(400, "Invalid message")
-            messages = session.get("history", [])[-100:] + [{"role":"user","content":prompt}]
+            files = body.get("attachments", [])
+            model = session.get("model","gpt-6.2-sol")
+            if not isinstance(files,list) or len(files)>3:
+                raise HTTPException(400,"Максимум 3 файла")
+            if files and not model.startswith("google:"):
+                raise HTTPException(400,"Вложения доступны через Мой API Google")
+            total = 0
+            for f in files:
+                try:
+                    if f["mime"] not in ("image/png","image/jpeg","image/webp","application/pdf","text/plain","text/csv"):
+                        raise ValueError()
+                    total += len(base64.b64decode(f["data"],validate=True))
+                    if total > 8*1024*1024:
+                        raise ValueError()
+                except (ValueError, KeyError, TypeError, binascii.Error):
+                    raise HTTPException(400,"Неподдерживаемый файл или превышен лимит 8 МБ")
+            messages = session.get("history", [])[-100:] + [{"role":"user","content":prompt,"files":[str(f.get("name","Файл"))[:150] for f in files]}]
+            media = []
             try:
-                answer = await completion(session.get("model","gpt-6.2-sol"), messages)
+                answer = await completion(model, [{"role":m["role"],"content":m["content"]} for m in messages], files, media)
                 if not isinstance(answer,str) or not answer.strip():
                     raise ValueError("Empty answer")
             except httpx.HTTPStatusError as exc:
@@ -451,4 +484,4 @@ async def miniapp_chat(request: Request):
             await save_session(chat_id)
         snapshot()
         await save_session(chat_id)
-        return {"history":session.get("history",[]),"model":session.get("model","gpt-6.2-sol"),"models":MODELS,"google_models":await google_models(),"google_configured":bool(GEMINI_API_KEY),"dialogs":[{"id":k,"title":v["title"]} for k,v in reversed(list(dialogs.items()))],"active":session["active_dialog"],"persistent":pool is not None}
+        return {"media":media if action=="send" else [],"history":session.get("history",[]),"model":session.get("model","gpt-6.2-sol"),"models":MODELS,"google_models":await google_models(),"google_configured":bool(GEMINI_API_KEY),"dialogs":[{"id":k,"title":v["title"]} for k,v in reversed(list(dialogs.items()))],"active":session["active_dialog"],"persistent":pool is not None}
