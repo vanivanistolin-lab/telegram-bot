@@ -1,6 +1,11 @@
 """AI Hub Telegram bot, running via HTTPS webhook on Render."""
 import asyncio
 import hashlib
+import hmac
+import time
+import secrets
+from urllib.parse import parse_qsl
+from fastapi.responses import HTMLResponse
 import html
 import re
 import json
@@ -129,6 +134,15 @@ async def handle_callback(q):
 
 
 async def send_formatted(chat_id, answer):
+    answer_id = secrets.token_urlsafe(16)
+    session = sessions.setdefault(chat_id, {})
+    archive = session.setdefault("answers", {})
+    archive[answer_id] = answer
+    while len(archive) > 20:
+        archive.pop(next(iter(archive)))
+    await save_session(chat_id)
+    mini_button = {"text": "📖 Открыть ответ / копировать", "web_app": {"url": PUBLIC_URL + "/miniapp?id=" + answer_id}}
+
     pattern = re.compile(r"(?m)^[ \t]*(\x60{3,}|~{3,})[ \t]*([^\n]*)\n(.*?)(?:^[ \t]*\1[ \t]*(?:\n|$)|\Z)", re.S | re.M)
     parts = []
     pos = 0
@@ -148,7 +162,7 @@ async def send_formatted(chat_id, answer):
         import io
         response = await app.state.client.post(
             f"https://api.telegram.org/bot{BOT_TOKEN}/sendDocument",
-            data={"chat_id": str(chat_id), "caption": "Ответ целиком — в файле, без разделения на сообщения."},
+            data={"chat_id": str(chat_id), "caption": "Ответ целиком — в файле. Открой Mini App для копирования.", "reply_markup": json.dumps({"inline_keyboard": [[mini_button]]})},
             files={"document": ("answer.md", io.BytesIO(answer.encode("utf-8")), "text/markdown")},
             timeout=30
         )
@@ -157,6 +171,8 @@ async def send_formatted(chat_id, answer):
     payload = {"chat_id": chat_id, "text": "".join(parts), "parse_mode": "HTML"}
     if len(codes) == 1 and 0 < len(codes[0].encode("utf-16-le")) // 2 <= 256:
         payload["reply_markup"] = {"inline_keyboard": [[{"text": "📋 Скопировать код", "copy_text": {"text": codes[0]}}]]}
+    if PUBLIC_URL:
+        payload.setdefault("reply_markup", {"inline_keyboard": []})["inline_keyboard"].append([mini_button])
     try:
         await telegram("sendMessage", payload)
     except httpx.HTTPStatusError as exc:
@@ -290,3 +306,31 @@ async def webhook(request: Request):
         raise HTTPException(status_code=400, detail="Invalid JSON")
     asyncio.create_task(process_update(data))
     return {"ok": True}
+
+
+@app.get("/miniapp", response_class=HTMLResponse)
+async def miniapp():
+    return HTMLResponse((Path(__file__).parent / "aihub_miniapp.html").read_text(encoding="utf-8"), headers={"Cache-Control": "no-store"})
+
+
+@app.post("/miniapp/answer")
+async def miniapp_answer(request: Request):
+    body = await request.json()
+    try:
+        fields = dict(parse_qsl(body.get("initData", ""), strict_parsing=True))
+        supplied = fields.pop("hash")
+        check = "\n".join(f"{k}={v}" for k, v in sorted(fields.items()))
+        secret = hmac.new(b"WebAppData", BOT_TOKEN.encode(), hashlib.sha256).digest()
+        expected = hmac.new(secret, check.encode(), hashlib.sha256).hexdigest()
+        age = time.time() - int(fields["auth_date"])
+        user = json.loads(fields["user"])
+        if not BOT_TOKEN or not hmac.compare_digest(supplied, expected) or not -60 <= age <= 3600 or str(user["id"]) != OWNER_ID:
+            raise ValueError("Unauthorized")
+    except (ValueError, KeyError, TypeError):
+        raise HTTPException(status_code=403, detail="Unauthorized")
+    session = await load_session(int(user["id"]))
+    archive = session.get("answers", {})
+    answer = archive.get(body.get("id"))
+    if answer is None:
+        raise HTTPException(status_code=404, detail="Answer unavailable")
+    return {"answer": answer}
