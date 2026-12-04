@@ -130,33 +130,39 @@ async def handle_callback(q):
 
 async def send_formatted(chat_id, answer):
     pattern = re.compile(r"(?m)^[ \t]*(\x60{3,}|~{3,})[ \t]*([^\n]*)\n(.*?)(?:^[ \t]*\1[ \t]*(?:\n|$)|\Z)", re.S | re.M)
+    parts = []
     pos = 0
-    async def plain(value):
-        if value.strip():
-            for i in range(0, len(value), 1900):
-                await send(chat_id, value[i:i+1900])
+    codes = []
     for match in pattern.finditer(answer):
-        await plain(answer[pos:match.start()])
+        parts.append(html.escape(answer[pos:match.start()], quote=False))
         language = match.group(2).strip().split()
         language = language[0] if language else ""
         language = language if re.fullmatch(r"[a-zA-Z0-9_+#.-]{1,32}", language) else ""
         code = match.group(3)
-        for i in range(0, len(code), 1900):
-            chunk = code[i:i+1900]
-            escaped = html.escape(chunk, quote=False)
-            markup = f'<pre><code class="language-{language}">{escaped}</code></pre>' if language else f"<pre>{escaped}</pre>"
-            payload = {"chat_id": chat_id, "text": markup, "parse_mode": "HTML"}
-            if len(chunk.encode("utf-16-le")) // 2 <= 256:
-                payload["reply_markup"] = {"inline_keyboard": [[{"text": "📋 Скопировать код", "copy_text": {"text": chunk}}]]}
-            try:
-                await telegram("sendMessage", payload)
-            except httpx.HTTPStatusError as exc:
-                if exc.response.status_code != 400:
-                    raise
-                payload.pop("reply_markup", None)
-                await telegram("sendMessage", payload)
+        codes.append(code)
+        escaped = html.escape(code, quote=False)
+        parts.append(f'<pre><code class="language-{language}">{escaped}</code></pre>' if language else f"<pre>{escaped}</pre>")
         pos = match.end()
-    await plain(answer[pos:])
+    parts.append(html.escape(answer[pos:], quote=False))
+    if len(answer.encode("utf-16-le")) // 2 > 4096:
+        import io
+        response = await app.state.client.post(
+            f"https://api.telegram.org/bot{BOT_TOKEN}/sendDocument",
+            data={"chat_id": str(chat_id), "caption": "Ответ целиком — в файле, без разделения на сообщения."},
+            files={"document": ("answer.md", io.BytesIO(answer.encode("utf-8")), "text/markdown")},
+            timeout=30
+        )
+        response.raise_for_status()
+        return
+    payload = {"chat_id": chat_id, "text": "".join(parts), "parse_mode": "HTML"}
+    if len(codes) == 1 and 0 < len(codes[0].encode("utf-16-le")) // 2 <= 256:
+        payload["reply_markup"] = {"inline_keyboard": [[{"text": "📋 Скопировать код", "copy_text": {"text": codes[0]}}]]}
+    try:
+        await telegram("sendMessage", payload)
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code != 400:
+            raise
+        await send(chat_id, answer)
 
 
 async def reply_ai(chat_id, prompt):
