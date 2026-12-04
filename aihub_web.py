@@ -1,6 +1,8 @@
 """AI Hub Telegram bot, running via HTTPS webhook on Render."""
 import asyncio
 import hashlib
+import html
+import re
 import json
 import logging
 import os
@@ -109,6 +111,38 @@ async def handle_callback(q):
         await send(chat_id, f"✅ Выбрана: {model}\nКоэффициент: ×{cost}\n\nТеперь отправь сообщение.")
 
 
+
+async def send_formatted(chat_id, answer):
+    pattern = re.compile(r"(?m)^[ \t]*(\x60{3,}|~{3,})[ \t]*([^\n]*)\n(.*?)(?:^[ \t]*\1[ \t]*(?:\n|$)|\Z)", re.S | re.M)
+    pos = 0
+    async def plain(value):
+        if value.strip():
+            for i in range(0, len(value), 1900):
+                await send(chat_id, value[i:i+1900])
+    for match in pattern.finditer(answer):
+        await plain(answer[pos:match.start()])
+        language = match.group(2).strip().split()
+        language = language[0] if language else ""
+        language = language if re.fullmatch(r"[a-zA-Z0-9_+#.-]{1,32}", language) else ""
+        code = match.group(3)
+        for i in range(0, len(code), 1900):
+            chunk = code[i:i+1900]
+            escaped = html.escape(chunk, quote=False)
+            markup = f'<pre><code class="language-{language}">{escaped}</code></pre>' if language else f"<pre>{escaped}</pre>"
+            payload = {"chat_id": chat_id, "text": markup, "parse_mode": "HTML"}
+            if len(chunk.encode("utf-16-le")) // 2 <= 256:
+                payload["reply_markup"] = {"inline_keyboard": [[{"text": "📋 Скопировать код", "copy_text": {"text": chunk}}]]}
+            try:
+                await telegram("sendMessage", payload)
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code != 400:
+                    raise
+                payload.pop("reply_markup", None)
+                await telegram("sendMessage", payload)
+        pos = match.end()
+    await plain(answer[pos:])
+
+
 async def reply_ai(chat_id, prompt):
     lock = locks.setdefault(chat_id, asyncio.Lock())
     async with lock:
@@ -124,7 +158,7 @@ async def reply_ai(chat_id, prompt):
             response = await app.state.client.post(
                 AI_BASE_URL + "/chat/completions",
                 headers={"Authorization": "Bearer " + AI_API_KEY},
-                json={"model": model, "messages": messages, "stream": False},
+                json={"model": model, "messages": [{"role": "system", "content": "Format all source code in fenced Markdown code blocks with a language identifier. Keep explanations outside code fences."}] + messages, "stream": False},
                 timeout=110
             )
             response.raise_for_status()
@@ -132,8 +166,7 @@ async def reply_ai(chat_id, prompt):
             if not isinstance(answer, str) or not answer.strip():
                 raise ValueError("Invalid completion")
             session["history"] = (messages + [{"role": "assistant", "content": answer}])[-12:]
-            for n in range(0, len(answer), 3800):
-                await send(chat_id, answer[n:n + 3800])
+            await send_formatted(chat_id, answer)
         except httpx.HTTPStatusError as ex:
             code = ex.response.status_code
             log.warning("AI API HTTP %s", code)
