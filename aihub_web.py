@@ -380,12 +380,16 @@ async def completion(model, messages):
                 contents[-1]["parts"].append(part)
             else:
                 contents.append({"role":role,"parts":[part]})
-        response = await app.state.client.post(
-            "https://generativelanguage.googleapis.com/v1beta/models/"+name+":generateContent",
-            headers={"x-goog-api-key":GEMINI_API_KEY},
-            json={"contents":contents,"systemInstruction":{"parts":[{"text":"Format source code in fenced Markdown code blocks."}]}},
-            timeout=110)
-        log.info("Google model %s returned HTTP %s",name,response.status_code)
+        for attempt in range(6):
+            response = await app.state.client.post(
+                "https://generativelanguage.googleapis.com/v1beta/models/"+name+":generateContent",
+                headers={"x-goog-api-key":GEMINI_API_KEY},
+                json={"contents":contents,"systemInstruction":{"parts":[{"text":"Format source code in fenced Markdown code blocks."}]}},
+                timeout=110)
+            log.info("Google model %s returned HTTP %s",name,response.status_code)
+            if response.status_code != 503 or attempt == 5:
+                break
+            await asyncio.sleep(2 ** attempt)
         response.raise_for_status()
         data = response.json()
         return "\n".join(p["text"] for p in data["candidates"][0]["content"]["parts"] if "text" in p and not p.get("thought"))
