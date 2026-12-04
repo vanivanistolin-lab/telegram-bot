@@ -10,6 +10,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 import httpx
+import asyncpg
 from fastapi import FastAPI, HTTPException, Request
 
 logging.basicConfig(level=logging.INFO)
@@ -23,6 +24,19 @@ AI_BASE_URL = os.getenv("AI_BASE_URL", "https://ai.starimg.ru/v1").rstrip("/")
 PUBLIC_URL = os.getenv("PUBLIC_URL", os.getenv("RENDER_EXTERNAL_URL", "")).rstrip("/")
 WEBHOOK_SECRET = hashlib.sha256(BOT_TOKEN.encode()).hexdigest() if BOT_TOKEN else ""
 sessions = {}
+pool = None
+
+async def load_session(chat_id):
+    if pool is not None:
+        row = await pool.fetchval("SELECT data FROM chat_memory WHERE chat_id=$1", chat_id)
+        if row is not None:
+            sessions[chat_id] = json.loads(row)
+    return sessions.setdefault(chat_id, {})
+
+async def save_session(chat_id):
+    if pool is not None:
+        await pool.execute("INSERT INTO chat_memory(chat_id,data) VALUES($1,$2::jsonb) ON CONFLICT(chat_id) DO UPDATE SET data=EXCLUDED.data", chat_id, json.dumps(sessions.get(chat_id, {})))
+
 locks = {}
 
 
@@ -83,11 +97,13 @@ async def handle_callback(q):
         return
     await telegram("answerCallbackQuery", {"callback_query_id": callback_id})
     chat_id = q["message"]["chat"]["id"]
+    await load_session(chat_id)
     data = q.get("data", "")
     if data == "groups":
         await show_groups(chat_id)
     elif data == "new":
         sessions.setdefault(chat_id, {}).pop("history", None)
+        await save_session(chat_id)
         await send(chat_id, "✅ История текущего диалога очищена.")
     elif data == "settings":
         await send(chat_id, "⚙️ Модель: " + sessions.get(chat_id, {}).get("model", "gpt-6.2-sol")
@@ -107,7 +123,7 @@ async def handle_callback(q):
             return
         session = sessions.setdefault(chat_id, {})
         session["model"] = model
-        session["history"] = []
+        await save_session(chat_id)
         await send(chat_id, f"✅ Выбрана: {model}\nКоэффициент: ×{cost}\n\nТеперь отправь сообщение.")
 
 
@@ -146,10 +162,10 @@ async def send_formatted(chat_id, answer):
 async def reply_ai(chat_id, prompt):
     lock = locks.setdefault(chat_id, asyncio.Lock())
     async with lock:
-        session = sessions.setdefault(chat_id, {})
+        session = await load_session(chat_id)
         model = session.get("model", "gpt-6.2-sol")
         old = session.get("history", [])
-        messages = old[-12:] + [{"role": "user", "content": prompt}]
+        messages = old[-100:] + [{"role": "user", "content": prompt}]
         await telegram("sendChatAction", {"chat_id": chat_id, "action": "typing"})
         if not AI_API_KEY:
             await send(chat_id, "⚠️ AI_API_KEY ещё не настроен в Render.")
@@ -165,7 +181,8 @@ async def reply_ai(chat_id, prompt):
             answer = response.json()["choices"][0]["message"]["content"]
             if not isinstance(answer, str) or not answer.strip():
                 raise ValueError("Invalid completion")
-            session["history"] = (messages + [{"role": "assistant", "content": answer}])[-12:]
+            session["history"] = (messages + [{"role": "assistant", "content": answer}])[-100:]
+            await save_session(chat_id)
             await send_formatted(chat_id, answer)
         except httpx.HTTPStatusError as ex:
             code = ex.response.status_code
@@ -199,12 +216,17 @@ async def process_update(data):
         if user_id != OWNER_ID:
             await send(chat_id, "⛔ Доступ закрыт. Твой ID: " + user_id)
             return
-        if command in ("/start", "/help"):
+        await load_session(chat_id)
+        if command == "/memory":
+            count = len(sessions.get(chat_id, {}).get("history", []))
+            await send(chat_id, f"Память: {count}/100 сообщений. " + ("База подключена." if pool else "Временная память.") + " /new — очистить.")
+        elif command in ("/start", "/help"):
             await show_start(chat_id)
         elif command == "/model":
             await show_groups(chat_id)
         elif command == "/new":
             sessions.setdefault(chat_id, {}).pop("history", None)
+            await save_session(chat_id)
             await send(chat_id, "✅ Новый чат создан.")
         elif command == "/settings":
             await send(chat_id, "⚙️ Текущая модель: " + sessions.get(chat_id, {}).get("model", "gpt-6.2-sol"))
@@ -218,6 +240,11 @@ async def process_update(data):
 
 @asynccontextmanager
 async def lifespan(server):
+    global pool
+    database_url = os.getenv("DATABASE_URL")
+    if database_url:
+        pool = await asyncpg.create_pool(database_url, min_size=1, max_size=3)
+        await pool.execute("CREATE TABLE IF NOT EXISTS chat_memory (chat_id BIGINT PRIMARY KEY, data JSONB NOT NULL)")
     async with httpx.AsyncClient() as client:
         server.state.client = client
         if BOT_TOKEN and PUBLIC_URL:
@@ -234,6 +261,8 @@ async def lifespan(server):
         else:
             log.warning("Telegram webhook not configured: set BOT_TOKEN and PUBLIC_URL")
         yield
+    if pool is not None:
+        await pool.close()
 
 
 app = FastAPI(lifespan=lifespan)
