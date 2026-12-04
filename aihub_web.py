@@ -1,0 +1,224 @@
+"""AI Hub Telegram bot, running via HTTPS webhook on Render."""
+import asyncio
+import hashlib
+import json
+import logging
+import os
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+import httpx
+from fastapi import FastAPI, HTTPException, Request
+
+logging.basicConfig(level=logging.INFO)
+log = logging.getLogger("aihub")
+MODELS = json.loads((Path(__file__).parent / "aihub_models.json").read_text(encoding="utf-8"))
+PROVIDERS = list(MODELS)
+OWNER_ID = os.getenv("OWNER_ID", "6319356231")
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+AI_API_KEY = os.getenv("AI_API_KEY", "").strip()
+AI_BASE_URL = os.getenv("AI_BASE_URL", "https://ai.starimg.ru/v1").rstrip("/")
+PUBLIC_URL = os.getenv("PUBLIC_URL", os.getenv("RENDER_EXTERNAL_URL", "")).rstrip("/")
+WEBHOOK_SECRET = hashlib.sha256(BOT_TOKEN.encode()).hexdigest() if BOT_TOKEN else ""
+sessions = {}
+locks = {}
+
+
+async def telegram(method, payload):
+    if not BOT_TOKEN:
+        raise RuntimeError("BOT_TOKEN not configured")
+    response = await app.state.client.post(
+        f"https://api.telegram.org/bot{BOT_TOKEN}/{method}", json=payload, timeout=25
+    )
+    response.raise_for_status()
+    data = response.json()
+    if not data.get("ok"):
+        raise RuntimeError("Telegram API rejected " + method)
+    return data
+
+
+async def send(chat_id, text, buttons=None):
+    payload = {"chat_id": chat_id, "text": text}
+    if buttons:
+        payload["reply_markup"] = {"inline_keyboard": buttons}
+    return await telegram("sendMessage", payload)
+
+
+def keyboard_for_groups():
+    return [[{"text": name, "callback_data": f"g:{idx}"}]
+            for idx, name in enumerate(PROVIDERS)]
+
+
+def keyboard_for_models(group_index):
+    entries = MODELS[PROVIDERS[group_index]]
+    return [
+        [{"text": f"{model} (×{cost})", "callback_data": f"m:{group_index}:{idx}"}]
+        for idx, (model, cost) in enumerate(entries)
+    ] + [[{"text": "⬅️ Назад", "callback_data": "groups"}]]
+
+
+async def show_groups(chat_id):
+    await send(chat_id, "🧠 Выбери семейство нейросетей:", keyboard_for_groups())
+
+
+async def show_start(chat_id):
+    current = sessions.get(chat_id, {}).get("model", "gpt-6.2-sol")
+    await send(
+        chat_id,
+        f"🤖 AI Hub\nТекущая модель: {current}\n\nВыбери модель или напиши сообщение.",
+        [[{"text": "🧠 Выбрать модель", "callback_data": "groups"}],
+         [{"text": "🗑 Новый чат", "callback_data": "new"},
+          {"text": "⚙️ Настройки", "callback_data": "settings"}]]
+    )
+
+
+async def handle_callback(q):
+    user_id = str(q.get("from", {}).get("id", ""))
+    callback_id = q.get("id")
+    if user_id != OWNER_ID:
+        await telegram("answerCallbackQuery", {"callback_query_id": callback_id,
+                                                "text": "Нет доступа", "show_alert": True})
+        return
+    await telegram("answerCallbackQuery", {"callback_query_id": callback_id})
+    chat_id = q["message"]["chat"]["id"]
+    data = q.get("data", "")
+    if data == "groups":
+        await show_groups(chat_id)
+    elif data == "new":
+        sessions.setdefault(chat_id, {}).pop("history", None)
+        await send(chat_id, "✅ История текущего диалога очищена.")
+    elif data == "settings":
+        await send(chat_id, "⚙️ Модель: " + sessions.get(chat_id, {}).get("model", "gpt-6.2-sol")
+                   + "\nAPI: AI STAR")
+    elif data.startswith("g:"):
+        try:
+            index = int(data.split(":")[1])
+            provider = PROVIDERS[index]
+        except (ValueError, IndexError):
+            return
+        await send(chat_id, "📚 " + provider + " — выбери модель:", keyboard_for_models(index))
+    elif data.startswith("m:"):
+        try:
+            _, i, j = data.split(":")
+            model, cost = MODELS[PROVIDERS[int(i)]][int(j)]
+        except (ValueError, IndexError):
+            return
+        session = sessions.setdefault(chat_id, {})
+        session["model"] = model
+        session["history"] = []
+        await send(chat_id, f"✅ Выбрана: {model}\nКоэффициент: ×{cost}\n\nТеперь отправь сообщение.")
+
+
+async def reply_ai(chat_id, prompt):
+    lock = locks.setdefault(chat_id, asyncio.Lock())
+    async with lock:
+        session = sessions.setdefault(chat_id, {})
+        model = session.get("model", "gpt-6.2-sol")
+        old = session.get("history", [])
+        messages = old[-12:] + [{"role": "user", "content": prompt}]
+        await telegram("sendChatAction", {"chat_id": chat_id, "action": "typing"})
+        if not AI_API_KEY:
+            await send(chat_id, "⚠️ AI_API_KEY ещё не настроен в Render.")
+            return
+        try:
+            response = await app.state.client.post(
+                AI_BASE_URL + "/chat/completions",
+                headers={"Authorization": "Bearer " + AI_API_KEY},
+                json={"model": model, "messages": messages, "stream": False},
+                timeout=110
+            )
+            response.raise_for_status()
+            answer = response.json()["choices"][0]["message"]["content"]
+            if not isinstance(answer, str) or not answer.strip():
+                raise ValueError("Invalid completion")
+            session["history"] = (messages + [{"role": "assistant", "content": answer}])[-12:]
+            for n in range(0, len(answer), 3800):
+                await send(chat_id, answer[n:n + 3800])
+        except httpx.HTTPStatusError as ex:
+            code = ex.response.status_code
+            log.warning("AI API HTTP %s", code)
+            await send(chat_id, f"⚠️ AI STAR вернул HTTP {code}. Проверь ключ, баланс и модель.")
+        except (httpx.RequestError, ValueError, TypeError, KeyError, IndexError):
+            log.exception("AI request failed")
+            await send(chat_id, "⚠️ Не удалось получить ответ от AI STAR. Попробуй другую модель.")
+
+
+async def process_update(data):
+    try:
+        if "callback_query" in data:
+            await handle_callback(data["callback_query"])
+            return
+        msg = data.get("message", {})
+        chat = msg.get("chat", {})
+        if chat.get("type") != "private":
+            return
+        user_id = str(msg.get("from", {}).get("id", ""))
+        chat_id = chat.get("id")
+        message = msg.get("text", "")
+        if not message:
+            if user_id == OWNER_ID:
+                await send(chat_id, "Пока поддерживаются только текстовые сообщения.")
+            return
+        command = message.split()[0].split("@")[0].lower()
+        if command == "/id":
+            await send(chat_id, f"Твой Telegram ID: {user_id}")
+            return
+        if user_id != OWNER_ID:
+            await send(chat_id, "⛔ Доступ закрыт. Твой ID: " + user_id)
+            return
+        if command in ("/start", "/help"):
+            await show_start(chat_id)
+        elif command == "/model":
+            await show_groups(chat_id)
+        elif command == "/new":
+            sessions.setdefault(chat_id, {}).pop("history", None)
+            await send(chat_id, "✅ Новый чат создан.")
+        elif command == "/settings":
+            await send(chat_id, "⚙️ Текущая модель: " + sessions.get(chat_id, {}).get("model", "gpt-6.2-sol"))
+        elif message.startswith("/"):
+            await send(chat_id, "Команды: /start /model /new /settings /id")
+        else:
+            await reply_ai(chat_id, message)
+    except Exception:
+        log.exception("Update handling failed")
+
+
+@asynccontextmanager
+async def lifespan(server):
+    async with httpx.AsyncClient() as client:
+        server.state.client = client
+        if BOT_TOKEN and PUBLIC_URL:
+            try:
+                await telegram("setWebhook", {
+                    "url": PUBLIC_URL + "/telegram/webhook",
+                    "secret_token": WEBHOOK_SECRET,
+                    "allowed_updates": ["message", "callback_query"],
+                    "drop_pending_updates": False
+                })
+                log.info("Telegram webhook registered")
+            except Exception:
+                log.exception("Webhook setup failed")
+        else:
+            log.warning("Telegram webhook not configured: set BOT_TOKEN and PUBLIC_URL")
+        yield
+
+
+app = FastAPI(lifespan=lifespan)
+
+
+@app.get("/")
+@app.get("/healthz")
+async def health():
+    return {"service": "AI Hub", "status": "active" if BOT_TOKEN and PUBLIC_URL else "configuration_required"}
+
+
+@app.post("/telegram/webhook")
+async def webhook(request: Request):
+    if not BOT_TOKEN or request.headers.get("X-Telegram-Bot-Api-Secret-Token") != WEBHOOK_SECRET:
+        raise HTTPException(status_code=403, detail="Forbidden")
+    try:
+        data = await request.json()
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid JSON")
+    asyncio.create_task(process_update(data))
+    return {"ok": True}
