@@ -87,7 +87,7 @@ async def show_start(chat_id):
     await send(
         chat_id,
         f"🤖 AI Hub\nТекущая модель: {current}\n\nВыбери модель или напиши сообщение.",
-        [[{"text": "🧠 Выбрать модель", "callback_data": "groups"}],
+        [[{"text": "💬 Открыть AI Hub", "web_app": {"url": PUBLIC_URL + "/miniapp"}}], [{"text": "🧠 Выбрать модель", "callback_data": "groups"}],
          [{"text": "🗑 Новый чат", "callback_data": "new"},
           {"text": "⚙️ Настройки", "callback_data": "settings"}]]
     )
@@ -313,9 +313,8 @@ async def miniapp():
     return HTMLResponse((Path(__file__).parent / "aihub_miniapp.html").read_text(encoding="utf-8"), headers={"Cache-Control": "no-store"})
 
 
-@app.post("/miniapp/answer")
-async def miniapp_answer(request: Request):
-    body = await request.json()
+
+def mini_user(body):
     try:
         fields = dict(parse_qsl(body.get("initData", ""), strict_parsing=True))
         supplied = fields.pop("hash")
@@ -324,13 +323,59 @@ async def miniapp_answer(request: Request):
         expected = hmac.new(secret, check.encode(), hashlib.sha256).hexdigest()
         age = time.time() - int(fields["auth_date"])
         user = json.loads(fields["user"])
-        if not BOT_TOKEN or not hmac.compare_digest(supplied, expected) or not -60 <= age <= 3600 or str(user["id"]) != OWNER_ID:
+        if not BOT_TOKEN or not hmac.compare_digest(supplied, expected) or not -60 <= age <= 86400 or str(user["id"]) != OWNER_ID:
             raise ValueError("Unauthorized")
+        return int(user["id"])
     except (ValueError, KeyError, TypeError):
         raise HTTPException(status_code=403, detail="Unauthorized")
-    session = await load_session(int(user["id"]))
-    archive = session.get("answers", {})
-    answer = archive.get(body.get("id"))
+
+
+@app.post("/miniapp/answer")
+async def miniapp_answer(request: Request):
+    body = await request.json()
+    chat_id = mini_user(body)
+    session = await load_session(chat_id)
+    answer = session.get("answers", {}).get(body.get("id"))
     if answer is None:
         raise HTTPException(status_code=404, detail="Answer unavailable")
     return {"answer": answer}
+
+
+@app.post("/miniapp/chat")
+async def miniapp_chat(request: Request):
+    body = await request.json()
+    chat_id = mini_user(body)
+    async with locks.setdefault(chat_id, asyncio.Lock()):
+        session = await load_session(chat_id)
+        action = body.get("action", "state")
+        if action == "new":
+            session["history"] = []
+            await save_session(chat_id)
+        elif action == "model":
+            model = body.get("model")
+            if model not in {m[0] for group in MODELS.values() for m in group}:
+                raise HTTPException(400, "Unknown model")
+            session["model"] = model
+            await save_session(chat_id)
+        elif action == "send":
+            prompt = body.get("prompt", "")
+            if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 50000:
+                raise HTTPException(400, "Invalid message")
+            if not AI_API_KEY:
+                raise HTTPException(503, "AI key not configured")
+            messages = session.get("history", [])[-100:] + [{"role":"user","content":prompt}]
+            try:
+                response = await app.state.client.post(
+                    AI_BASE_URL + "/chat/completions",
+                    headers={"Authorization":"Bearer " + AI_API_KEY},
+                    json={"model":session.get("model","gpt-6.2-sol"),"messages":[{"role":"system","content":"Format source code in fenced Markdown code blocks."}]+messages,"stream":False},
+                    timeout=110)
+                response.raise_for_status()
+                answer = response.json()["choices"][0]["message"]["content"]
+                if not isinstance(answer,str) or not answer.strip():
+                    raise ValueError("Empty answer")
+            except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError):
+                raise HTTPException(502, "AI provider did not return an answer")
+            session["history"] = (messages + [{"role":"assistant","content":answer}])[-100:]
+            await save_session(chat_id)
+        return {"history":session.get("history",[]),"model":session.get("model","gpt-6.2-sol"),"models":MODELS}
