@@ -19,6 +19,7 @@ import asyncpg
 from fastapi import FastAPI, HTTPException, Request
 
 logging.basicConfig(level=logging.INFO)
+logging.getLogger("httpx").setLevel(logging.WARNING)
 log = logging.getLogger("aihub")
 MODELS = json.loads((Path(__file__).parent / "aihub_models.json").read_text(encoding="utf-8"))
 PROVIDERS = list(MODELS)
@@ -417,8 +418,15 @@ async def miniapp_chat(request: Request):
                 answer = await completion(session.get("model","gpt-6.2-sol"), messages)
                 if not isinstance(answer,str) or not answer.strip():
                     raise ValueError("Empty answer")
+            except httpx.HTTPStatusError as exc:
+                code = exc.response.status_code
+                if code == 429:
+                    raise HTTPException(429, "Лимит API исчерпан или слишком много запросов. Проверь квоту выбранной модели.")
+                if code in (401, 403):
+                    raise HTTPException(code, "API отклонил ключ или доступ к модели.")
+                raise HTTPException(502, f"Нейросеть вернула HTTP {code}")
             except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError):
-                raise HTTPException(502, "AI provider did not return an answer")
+                raise HTTPException(502, "Не удалось получить ответ от нейросети")
             session["history"] = (messages + [{"role":"assistant","content":answer}])[-100:]
             await save_session(chat_id)
         snapshot()
