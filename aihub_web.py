@@ -367,15 +367,31 @@ async def completion(model, messages):
     if model.startswith("google:"):
         if not GEMINI_API_KEY:
             raise ValueError("Google API key missing")
-        base = "https://generativelanguage.googleapis.com/v1beta/openai"
-        key = GEMINI_API_KEY
-        model = model.removeprefix("google:")
-    else:
-        base = AI_BASE_URL
-        key = AI_API_KEY
-    if not key:
+        name = model.removeprefix("google:")
+        if not re.fullmatch(r"[a-zA-Z0-9._-]+", name):
+            raise ValueError("Invalid model")
+        contents = []
+        for m in messages:
+            if m["role"] not in ("user", "assistant"):
+                continue
+            role = "model" if m["role"] == "assistant" else "user"
+            part = {"text":m["content"]}
+            if contents and contents[-1]["role"] == role:
+                contents[-1]["parts"].append(part)
+            else:
+                contents.append({"role":role,"parts":[part]})
+        response = await app.state.client.post(
+            "https://generativelanguage.googleapis.com/v1beta/models/"+name+":generateContent",
+            headers={"x-goog-api-key":GEMINI_API_KEY},
+            json={"contents":contents,"systemInstruction":{"parts":[{"text":"Format source code in fenced Markdown code blocks."}]}},
+            timeout=110)
+        log.info("Google model %s returned HTTP %s",name,response.status_code)
+        response.raise_for_status()
+        data = response.json()
+        return "\n".join(p["text"] for p in data["candidates"][0]["content"]["parts"] if "text" in p and not p.get("thought"))
+    if not AI_API_KEY:
         raise ValueError("API key missing")
-    response = await app.state.client.post(base+"/chat/completions",headers={"Authorization":"Bearer "+key},json={"model":model,"messages":[{"role":"system","content":"Format source code in fenced Markdown code blocks."}]+messages,"stream":False},timeout=110)
+    response = await app.state.client.post(AI_BASE_URL+"/chat/completions",headers={"Authorization":"Bearer "+AI_API_KEY},json={"model":model,"messages":[{"role":"system","content":"Format source code in fenced Markdown code blocks."}]+messages,"stream":False},timeout=110)
     response.raise_for_status()
     return response.json()["choices"][0]["message"]["content"]
 
