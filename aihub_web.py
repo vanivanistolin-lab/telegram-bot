@@ -348,9 +348,23 @@ async def miniapp_chat(request: Request):
     async with locks.setdefault(chat_id, asyncio.Lock()):
         session = await load_session(chat_id)
         action = body.get("action", "state")
+        dialogs = session.setdefault("dialogs", {})
+        active = session.setdefault("active_dialog", secrets.token_urlsafe(12))
+        def snapshot():
+            history = session.get("history", [])
+            title = next((m["content"][:65] for m in history if m["role"] == "user"), "Новый чат")
+            dialogs[session["active_dialog"]] = {"title":title,"history":history,"model":session.get("model","gpt-6.2-sol")}
+        snapshot()
         if action == "new":
+            session["active_dialog"] = secrets.token_urlsafe(12)
             session["history"] = []
-            await save_session(chat_id)
+        elif action == "open":
+            target = body.get("dialog")
+            if target not in dialogs:
+                raise HTTPException(404, "Dialog not found")
+            session["active_dialog"] = target
+            session["history"] = dialogs[target]["history"]
+            session["model"] = dialogs[target]["model"]
         elif action == "model":
             model = body.get("model")
             if model not in {m[0] for group in MODELS.values() for m in group}:
@@ -378,4 +392,6 @@ async def miniapp_chat(request: Request):
                 raise HTTPException(502, "AI provider did not return an answer")
             session["history"] = (messages + [{"role":"assistant","content":answer}])[-100:]
             await save_session(chat_id)
-        return {"history":session.get("history",[]),"model":session.get("model","gpt-6.2-sol"),"models":MODELS}
+        snapshot()
+        await save_session(chat_id)
+        return {"history":session.get("history",[]),"model":session.get("model","gpt-6.2-sol"),"models":MODELS,"dialogs":[{"id":k,"title":v["title"]} for k,v in reversed(list(dialogs.items()))],"active":session["active_dialog"],"persistent":pool is not None}
